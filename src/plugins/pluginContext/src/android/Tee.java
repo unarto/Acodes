@@ -10,17 +10,31 @@ import java.util.UUID;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import android.content.Context;
+import android.net.Uri;
 import org.apache.cordova.*;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 //auth plugin
 import com.foxdebug.acode.rk.auth.EncryptedPreferenceManager;
 
 public class Tee extends CordovaPlugin {
+
+    private static final int MAX_ARCHIVE_ENTRIES = 16 * 1024;
+    private static final long MAX_ARCHIVE_BYTES = 512L * 1024 * 1024;
+    private static final long MAX_ENTRY_BYTES = 128L * 1024 * 1024;
+    private static final int BUFFER_SIZE = 64 * 1024;
+    private static final Set<String> activeExtractions = ConcurrentHashMap.newKeySet();
 
     // pluginId : token
     private /*static*/ final Map<String, String> tokenStore = new ConcurrentHashMap<>();
@@ -44,6 +58,11 @@ public class Tee extends CordovaPlugin {
     @Override
     public boolean execute(String action, JSONArray args, CallbackContext callback)
             throws JSONException {
+
+        if ("extractPluginArchive".equals(action)) {
+            extractPluginArchive(args.getString(0), args.getString(1), args.getString(2), callback);
+            return true;
+        }
 
 
         if ("get_secret".equals(action)) {
@@ -124,6 +143,226 @@ public class Tee extends CordovaPlugin {
         }
 
         return false;
+    }
+
+    /**
+     * Extract a downloaded archive in native code. The previous plugin is kept
+     * in place until all archive entries have been streamed to a sibling
+     * staging directory and the directory swap succeeds.
+     */
+    private void extractPluginArchive(
+            final String archiveUri,
+            final String destinationUri,
+            final String manifest,
+            final CallbackContext callback
+    ) {
+        cordova.getThreadPool().execute(new Runnable() {
+            @Override
+            public void run() {
+                File staging = null;
+                File backup = null;
+                File destination = null;
+                String destinationPath = null;
+                try {
+                    File archive = webView.getResourceApi().mapUriToFile(Uri.parse(archiveUri));
+                    destination = webView.getResourceApi().mapUriToFile(Uri.parse(destinationUri));
+                    if (archive == null || !archive.isFile()) {
+                        throw new IOException("Plugin archive is unavailable");
+                    }
+                    if (destination == null || destination.getParentFile() == null) {
+                        throw new IOException("Plugin destination is unavailable");
+                    }
+
+                    File parent = destination.getParentFile().getCanonicalFile();
+                    destination = destination.getCanonicalFile();
+                    if (!destination.getParentFile().equals(parent)) {
+                        throw new IOException("Invalid plugin destination");
+                    }
+                    if (!parent.exists() && !parent.mkdirs()) {
+                        throw new IOException("Unable to create plugin directory");
+                    }
+                    destinationPath = destination.getPath();
+                    if (!activeExtractions.add(destinationPath)) {
+                        throw new IOException("Plugin installation is already in progress");
+                    }
+
+                    restoreInterruptedInstall(parent, destination);
+
+                    staging = new File(
+                            parent,
+                            "." + destination.getName() + ".install-" + UUID.randomUUID()
+                    );
+                    if (!staging.mkdirs()) {
+                        throw new IOException("Unable to create plugin staging directory");
+                    }
+
+                    extractArchive(archive, staging);
+                    writeManifest(staging, manifest);
+
+                    if (destination.exists()) {
+                        backup = new File(
+                                parent,
+                                "." + destination.getName() + ".backup-" + UUID.randomUUID()
+                        );
+                        if (!destination.renameTo(backup)) {
+                            throw new IOException("Unable to stage existing plugin");
+                        }
+                    }
+
+                    if (!staging.renameTo(destination)) {
+                        if (backup != null && backup.exists()) {
+                            backup.renameTo(destination);
+                        }
+                        throw new IOException("Unable to activate plugin");
+                    }
+                    staging = null;
+
+                    if (backup != null) {
+                        deleteRecursively(backup);
+                    }
+                    callback.success();
+                } catch (Exception error) {
+                    callback.error(error.getMessage() == null ? "Plugin extraction failed" : error.getMessage());
+                } finally {
+                    if (staging != null) {
+                        deleteRecursively(staging);
+                    }
+                    if (backup != null && backup.exists() && destination != null && !destination.exists()) {
+                        backup.renameTo(destination);
+                    }
+                    if (destinationPath != null) {
+                        activeExtractions.remove(destinationPath);
+                    }
+                }
+            }
+        });
+    }
+
+    private static void extractArchive(File archive, File destination) throws IOException {
+        int entryCount = 0;
+        long extractedBytes = 0;
+        byte[] buffer = new byte[BUFFER_SIZE];
+
+        try (ZipFile zipFile = new ZipFile(archive)) {
+            Enumeration<? extends ZipEntry> entries = zipFile.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                entryCount += 1;
+                if (entryCount > MAX_ARCHIVE_ENTRIES) {
+                    throw new IOException("Plugin archive contains too many files");
+                }
+
+                String name = normalizeArchivePath(entry.getName());
+                if (name == null) continue;
+                File output = new File(destination, name);
+                if (entry.isDirectory()) {
+                    if (!output.mkdirs() && !output.isDirectory()) {
+                        throw new IOException("Unable to create plugin directory");
+                    }
+                    continue;
+                }
+
+                long declaredSize = entry.getSize();
+                if (declaredSize > MAX_ENTRY_BYTES) {
+                    throw new IOException("Plugin archive contains an oversized file");
+                }
+                File outputParent = output.getParentFile();
+                if (!outputParent.exists() && !outputParent.mkdirs()) {
+                    throw new IOException("Unable to create plugin directory");
+                }
+
+                long entryBytes = 0;
+                try (
+                        InputStream input = zipFile.getInputStream(entry);
+                        FileOutputStream outputStream = new FileOutputStream(output)
+                ) {
+                    int count;
+                    while ((count = input.read(buffer)) != -1) {
+                        entryBytes += count;
+                        extractedBytes += count;
+                        if (entryBytes > MAX_ENTRY_BYTES || extractedBytes > MAX_ARCHIVE_BYTES) {
+                            throw new IOException("Plugin archive is too large");
+                        }
+                        outputStream.write(buffer, 0, count);
+                    }
+                }
+            }
+        }
+
+    }
+
+    /**
+     * The staging directory is newly created for each install, so rejecting
+     * absolute and parent paths is sufficient to keep every output below it.
+     * This avoids a canonical-path filesystem lookup for every archive entry.
+     */
+    private static String normalizeArchivePath(String path) throws IOException {
+        if (path == null) throw new IOException("Plugin archive contains an unsafe path");
+        String rawPath = path.replace('\\', '/');
+        if (rawPath.startsWith("/") || rawPath.matches("^[A-Za-z]:($|/.*)") || rawPath.indexOf('\0') >= 0) {
+            throw new IOException("Plugin archive contains an unsafe path");
+        }
+
+        StringBuilder normalizedPath = new StringBuilder(rawPath.length());
+        for (String segment : rawPath.split("/")) {
+            if (segment.isEmpty() || ".".equals(segment)) continue;
+            if ("..".equals(segment)) {
+                throw new IOException("Plugin archive attempts to write outside its directory");
+            }
+            if (normalizedPath.length() > 0) normalizedPath.append('/');
+            normalizedPath.append(segment);
+        }
+        return normalizedPath.length() == 0 ? null : normalizedPath.toString();
+    }
+
+    private static void writeManifest(File destination, String manifest) throws IOException {
+        try (FileOutputStream output = new FileOutputStream(new File(destination, "plugin.json"))) {
+            output.write(manifest.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    /**
+     * A directory rename cannot be made atomic with replacing an existing
+     * directory. If Android stops the app between the two renames, restore the
+     * most recent backup before beginning another installation.
+     */
+    private static void restoreInterruptedInstall(File parent, File destination) throws IOException {
+        String backupPrefix = "." + destination.getName() + ".backup-";
+        File[] children = parent.listFiles();
+        if (children == null) return;
+
+        File newestBackup = null;
+        for (File child : children) {
+            if (!child.isDirectory() || !child.getName().startsWith(backupPrefix)) continue;
+            if (newestBackup == null || child.lastModified() > newestBackup.lastModified()) {
+                newestBackup = child;
+            }
+        }
+
+        if (!destination.exists() && newestBackup != null) {
+            if (!newestBackup.renameTo(destination)) {
+                throw new IOException("Unable to restore previous plugin installation");
+            }
+        }
+
+        for (File child : children) {
+            if (child.isDirectory() && child.getName().startsWith(backupPrefix)) {
+                deleteRecursively(child);
+            }
+        }
+    }
+
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursively(child);
+                }
+            }
+        }
+        file.delete();
     }
 
 
