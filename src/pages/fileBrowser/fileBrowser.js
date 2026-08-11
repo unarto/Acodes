@@ -1733,7 +1733,7 @@ function FileBrowserInclude(mode, info, doesOpenLast = true) {
 
 		function render(dir) {
 			const { list, scroll } = dir;
-			const $list = createListEL();
+			const $list = createListEl();
 
 			if (list.length) {
 				for (const item of list) {
